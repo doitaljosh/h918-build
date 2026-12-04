@@ -1,0 +1,6 @@
+Kernel release: 7.4.0-rc3-h918-ipa07a-usbc04c+
+Kernel repository: https://github.com/doitaljosh/linux-h918
+Branch: h918/main
+Published commit: c79aac5f0e42fe4970fc989c0bc4262c346ac9ca
+Source tree: 525c0dd25c395099be691470204ed786be0517d2
+Original baseline: 05b87b2eaf14497096ed7cfda6b873bb96bbad78

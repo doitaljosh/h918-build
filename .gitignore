@@ -1,0 +1,15 @@
+*.img
+*.bin
+*.mbn
+*.mdt
+*.hcd
+*.ko
+*.ko.*
+*.tar
+*.tar.gz
+*.zip
+*.pem
+*.key
+*.log
+.env
+__pycache__/

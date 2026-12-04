@@ -1,0 +1,14 @@
+Kernel release: 7.4.0-rc3-h918-ipa07a-usbc04c+
+Kernel commit:
+d68d49e0d5c47f599f4be4a84fede7cfc6e37dc4
+
+Build artifact checksums:
+03cb0b1776cb51aa3a6d36017af260a6deae6871eddf3085a6e182574c2fb502  releases/7.4.0-rc3-h918-ipa07a-usbc04c+/boot.img
+fad3dccbf9d9fbc0bd15dbea21a713e245a90e274782c51bf84a5abc83d9d168  releases/7.4.0-rc3-h918-ipa07a-usbc04c+/kernel.config
+4321ce2962c229de72c28e33de28458adb956446c5f8c5c64f0d4d2707a5e170  releases/7.4.0-rc3-h918-ipa07a-usbc04c+/modules.tar.gz
+
+clang version 22.1.8 (Fedora 22.1.8-4.fc44)
+Target: aarch64-redhat-linux-gnu
+Thread model: posix
+InstalledDir: /usr/bin
+Configuration file: /etc/clang/aarch64-redhat-linux-gnu-clang.cfg

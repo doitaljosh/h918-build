@@ -1,0 +1,1 @@
+Review all files and git history for secrets, private identifiers, redistribution rights and hardcoded host paths before committing or publishing.

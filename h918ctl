@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""H918 unified host workflow. Fedora only; existing validated packager owns flash writes."""
+import argparse, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tarfile, tempfile, time, secrets
+P=pathlib.Path
+ROOT=P(os.environ.get('H918_ROOT',str(P.home()/'h918-mainline'))).resolve()
+SRC=ROOT/'linux-h918'; B=ROOT/'build-h918-native'; REL=ROOT/'releases/stable01a-55'
+STATE=ROOT/'artifacts'; DEP=ROOT/'h918-boot-deploy.sh'; MAINT=ROOT/'h918-maintain.py'
+IMG=ROOT/'h918-boot-native-OFFLINE.img'; DTB=B/'arch/arm64/boot/dts/qcom/msm8996-lg-h918.dtb'; KIMG=B/'arch/arm64/boot/Image'
+SSH=os.environ.get('H918_SSH','doitaljosh@192.168.7.2'); ADB=['adb','-s','LGH9182db4203e']; ENV=dict(os.environ,H918_ROOT=str(ROOT),H918_RPROC04_LAYOUT='1')
+STABLE='7.4.0-rc3-h918-stable01a+'
+
+def die(s): raise SystemExit('ERROR: '+s)
+def run(*args,**kw): return subprocess.run([str(x) for x in args],check=True,cwd=ROOT,env=ENV,**kw)
+def out(*args): return run(*args,stdout=subprocess.PIPE,text=True).stdout.strip()
+def sha(p):
+    with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+def write_json(p,obj):
+    p.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as f:
+        json.dump(obj,f,indent=2); f.write('\n'); n=P(f.name)
+    n.replace(p)
+def read_json(p):
+    if not p.is_file(): die('Missing '+str(p))
+    return json.loads(p.read_text())
+def krel():
+    r=(B/'include/config/kernel.release').read_text().strip()
+    if not re.fullmatch(r'[A-Za-z0-9._+-]+',r) or r in ('.','..'): die('Invalid kernel release')
+    return r
+def make(*args): run('make','-C',SRC,'O='+str(B),'ARCH=arm64','LLVM=1',*args)
+def deploy(mode,*args): run('bash',DEP,mode,*args)
+def maint(*args): run('python3',MAINT,*args)
+def verify(): maint('verify')
+def build_meta(): return {'release':krel(),'image':sha(KIMG),'dtb':sha(DTB),'config':sha(B/'.config')}
+def state_path(r): return STATE/r
+
+def build(revision,jobs):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}',revision): die('Invalid revision name')
+    if revision.lower()=='stable01a': die('Do not reuse the stable release name')
+    local='-h918-'+revision
+    # Refuse reuse of any previously staged release ID, even with differing + suffix.
+    if STATE.exists() and any(p.name.startswith('7.4.0-rc3'+local) for p in STATE.iterdir()): die('Revision already staged; choose a new revision')
+    verify()
+    run(SRC/'scripts/config','--file',B/'.config','--set-str','LOCALVERSION',local,'-d','LOCALVERSION_AUTO')
+    make('olddefconfig'); make('-j'+str(jobs),'Image','dtbs','modules')
+    r=krel()
+    if r==STABLE or state_path(r).exists(): die('Unexpected or reused release '+r)
+    write_json(STATE/'last-build.json',build_meta()); print('Built',r)
+
+def modules():
+    m=build_meta(); r=m['release']; d=state_path(r)
+    if r==STABLE: die('Stable release already archived; use a new revision for new modules')
+    if read_json(STATE/'last-build.json')!=m: die('Build outputs changed; run build first')
+    if d.exists(): die('Module release already staged; choose a new revision')
+    STATE.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.modules-',dir=STATE) as temp:
+        t=P(temp); make('INSTALL_MOD_PATH='+str(t),'INSTALL_MOD_STRIP=1','modules_install')
+        src=t/'lib/modules'/r
+        if not src.is_dir() or not (src/'modules.dep').is_file(): die('Missing module tree or modules.dep')
+        for name in ['build','source']:
+            p=src/name
+            if p.is_symlink(): p.unlink()
+        if not any(src.rglob('*.ko*')): die('No kernel modules found')
+        d.mkdir()
+        try:
+            run('tar','-czf',d/'modules.tar.gz','-C',src.parent,r)
+            m['modules']=sha(d/'modules.tar.gz'); write_json(d/'manifest.json',m)
+        except BaseException:
+            print('Incomplete staging at',d,file=sys.stderr); raise
+    print('Staged',d/'modules.tar.gz')
+
+# Runs on the phone as root, with archive already uploaded via normal-user SCP.
+REMOTE=r'''#!/bin/sh
+set -eu
+umask 022
+r=$1; a=$2; expected=$3
+[ "$(id -u)" = 0 ]
+[ "$(uname -m)" = aarch64 ]
+[ "$(cat /etc/h918-rootfs)" = 'LG-H918 Stage6 persistent rootfs' ]
+[ "$(findmnt -n -o UUID /)" = c058f936-31ef-4a7d-9eb7-9462db3562c5 ]
+[ "$(sha256sum "$a" | awk '{print $1}')" = "$expected" ]
+[ "$r" != "$(uname -r)" ] || { echo 'Refusing to replace running modules'; exit 1; }
+base=/lib/modules; dst=$base/$r
+[ ! -e "$dst" ] && [ ! -L "$dst" ] || { echo 'Module release exists; use new revision'; exit 1; }
+[ -f /etc/h918-native-ready ] && [ ! -L /etc/h918-native-ready ]
+tmp=$(mktemp -d "$base/.h918-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+# Archive was created locally from modules_install and verified by SHA256.
+tar -xzf "$a" -C "$tmp"
+[ -s "$tmp/$r/modules.dep" ]
+[ -d "$tmp/$r/kernel" ]
+[ -n "$(find "$tmp/$r/kernel" -type f -name 'brcmfmac.ko*' -print -quit)" ]
+[ -n "$(find "$tmp/$r/kernel" -type f -name 'hci_uart.ko*' -print -quit)" ]
+first=$(find "$tmp/$r/kernel" -type f -name '*.ko*' -print -quit)
+[ -n "$first" ]; v=$(modinfo -F vermagic "$first"); [ "${v%% *}" = "$r" ]
+mv "$tmp/$r" "$dst"
+depmod -a "$r"
+[ -s "$dst/modules.dep" ]
+cp -p /etc/h918-native-ready "/etc/h918-native-ready.pre-$r"
+marker=$(mktemp /etc/.h918-ready.XXXXXX)
+cat /etc/h918-native-ready > "$marker"
+if ! grep -Fxq "$r" "$marker"; then printf '\n%s\n' "$r" >> "$marker"; fi
+chmod 0644 "$marker"; mv "$marker" /etc/h918-native-ready
+sync
+echo "PASS: installed $r and updated readiness marker"
+'''
+def staged():
+    m=build_meta(); d=state_path(m['release']); saved=read_json(d/'manifest.json')
+    if any(saved.get(k)!=v for k,v in m.items()) or saved.get('modules')!=sha(d/'modules.tar.gz'): die('Staged modules do not match current build')
+    return d,saved
+
+def module_checks(d,m):
+    r=m['release']
+    checks=[]
+    with tarfile.open(d/'modules.tar.gz','r:gz') as t:
+        for f in t:
+            if not f.isfile() or not re.search(r'\.ko(?:\.[A-Za-z0-9]+)?$',f.name): continue
+            if not f.name.startswith(r+'/kernel/') or not re.fullmatch(r'[A-Za-z0-9_./+-]+',f.name) or '..' in P(f.name).parts:
+                die('Unexpected module archive path: '+f.name)
+            with t.extractfile(f) as fd: digest=hashlib.file_digest(fd,'sha256').hexdigest()
+            checks.append(digest+'  '+f.name+'\n')
+    if not checks: die('No module payloads in archive')
+    return ''.join(checks),len(checks)
+
+ROOT_VERIFY=r'''#!/bin/sh
+set -eu
+fail() { echo "FAIL: $*" >&2; exit 1; }
+r=$1; checks=$2; expected=$3; nonce=$4
+[ "$(id -u)" = 0 ] || fail 'run as root'
+[ "$(uname -m)" = aarch64 ] || fail 'architecture'
+[ "$(cat /etc/h918-rootfs)" = 'LG-H918 Stage6 persistent rootfs' ] || fail 'rootfs marker'
+[ "$(findmnt -n -o UUID /)" = c058f936-31ef-4a7d-9eb7-9462db3562c5 ] || fail 'rootfs UUID'
+grep -Fxq "$r" /etc/h918-native-ready || fail 'native readiness marker'
+[ -s "/lib/modules/$r/modules.dep" ] || fail 'modules.dep missing or empty'
+[ "$(sha256sum "$checks" | awk '{print $1}')" = "$expected" ] || fail 'checksum manifest digest'
+cd /lib/modules
+sha256sum -c "$checks" >/dev/null || fail 'installed module payload mismatch'
+proof=/run/h918-sync-proof-$nonce
+[ ! -e "$proof" ] && [ ! -L "$proof" ] || fail 'proof already exists'
+umask 022
+tmp=$(mktemp /run/.h918-sync-proof.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' "H918 verified $nonce $r $expected" > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" "$proof"
+echo "PASS: verified installed module payloads, rootfs identity and readiness for $r"
+'''
+
+def verify_installed_modules(d,m,method,remote):
+    r=m['release']; checks,count=module_checks(d,m)
+    if method=='manual':
+        nonce=secrets.token_hex(16)
+        digest=hashlib.sha256(checks.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as temp:
+            script=P(temp)/('verify-'+nonce+'.sh'); script.write_text(ROOT_VERIFY)
+            manifest=P(temp)/('checks-'+nonce+'.sha256'); manifest.write_text(checks)
+            run('scp',script,manifest,SSH+':'+remote+'/')
+            for local in (script,manifest):
+                if out('ssh',SSH,'sha256sum '+shlex.quote(remote+'/'+local.name)).split()[0]!=sha(local):
+                    die('Remote verification file checksum mismatch: '+local.name)
+        cmd=' '.join(shlex.quote(x) for x in ('sh',remote+'/'+script.name,r,remote+'/'+manifest.name,digest,nonce))
+        print('Run this verification command in the V20 root shell:',flush=True)
+        print(cmd,flush=True)
+        input('After the root verifier prints PASS, press Enter here (Ctrl-C to cancel): ')
+        proof='/run/h918-sync-proof-'+nonce
+        q=shlex.quote(proof)
+        actual=out('ssh',SSH,'set -eu; test -f '+q+'; test ! -L '+q+'; test "$(stat -c %u:%a '+q+')" = 0:644; cat '+q)
+        if actual!=f'H918 verified {nonce} {r} {digest}': die('Root verification proof mismatch')
+    else:
+        # Verify using the same privileged method as installation; no unprivileged UUID probe.
+        cmd=' '.join(shlex.quote(x) for x in ('sh','-c',
+            'set -eu; test "$(cat /etc/h918-rootfs)" = "LG-H918 Stage6 persistent rootfs"; '
+            'test "$(findmnt -n -o UUID /)" = c058f936-31ef-4a7d-9eb7-9462db3562c5; '
+            'grep -Fxq "$1" /etc/h918-native-ready; cd /lib/modules; test -s "$1/modules.dep"; sha256sum -c "$2" >/dev/null',
+            'h918-verify',r,remote+'/verify-checks.sha256'))
+        with tempfile.TemporaryDirectory() as temp:
+            manifest=P(temp)/'verify-checks.sha256'; manifest.write_text(checks)
+            run('scp',manifest,SSH+':'+remote+'/')
+            if out('ssh',SSH,'sha256sum '+shlex.quote(remote+'/'+manifest.name)).split()[0]!=sha(manifest): die('Remote verification manifest mismatch')
+        run('ssh','-t',SSH,('sudo '+cmd) if method=='sudo' else ('su -c '+shlex.quote(cmd)))
+    print('PASS: verified',count,'installed module payloads and readiness marker')
+
+def sync_modules(method='manual',remote=None,verify_only=False):
+    d,m=staged(); r=m['release']
+    if remote is None:
+        remote=out('ssh',SSH,'mktemp -d /tmp/h918-sync.XXXXXX')
+        if not re.fullmatch(r'/tmp/h918-sync\.[A-Za-z0-9]+',remote): die('Unexpected remote staging path')
+        with tempfile.TemporaryDirectory() as t:
+            h=P(t)/'install.sh'; h.write_text(REMOTE)
+            run('scp',d/'modules.tar.gz',h,SSH+':'+remote+'/')
+    else:
+        if not re.fullmatch(r'/tmp/h918-sync\.[A-Za-z0-9]+',remote): die('Unexpected remote staging path')
+    script=remote+'/install.sh'; archive=remote+'/modules.tar.gz'
+    for path,expected in [(script,hashlib.sha256(REMOTE.encode()).hexdigest()),(archive,m['modules'])]:
+        actual=out('ssh',SSH,'sha256sum '+shlex.quote(path)).split()[0]
+        if actual!=expected: die('Remote staging checksum mismatch: '+path)
+    cmd='sh '+shlex.quote(script)+' '+shlex.quote(r)+' '+shlex.quote(archive)+' '+m['modules']
+    if verify_only:
+        print('Verification only: existing installed modules will not be replaced.')
+    elif method=='manual':
+        print('Run the following command in your existing root shell on the V20:')
+        print(cmd,flush=True)
+        input('After the installer prints PASS, press Enter here to verify (Ctrl-C to cancel): ')
+    elif method=='sudo':
+        run('ssh','-t',SSH,'sudo '+cmd)
+    else:
+        run('ssh','-t',SSH,'su -c '+shlex.quote(cmd))
+    verify_installed_modules(d,m,method,remote)
+    write_json(d/'synced.json',m); print('Recorded successful module sync')
+    run('ssh',SSH,'rm -rf -- '+shlex.quote(remote))
+
+def package():
+    deploy('--package'); deploy('--validate-offline')
+    m=build_meta(); m['boot']=sha(IMG); write_json(STATE/'candidate.json',m)
+
+def flash():
+    d,m=staged(); c=read_json(STATE/'candidate.json')
+    if any(c.get(k)!=v for k,v in build_meta().items()) or c.get('boot')!=sha(IMG): die('Candidate not bound to current build; run package')
+    if read_json(d/'synced.json')!=m: die('Matching modules not synced; run sync first')
+    deploy('--preflight'); deploy('--flash')
+
+def layout():
+    verify(); old=ROOT/'h918-stage5-native/gpu-firmware'; new=ROOT/'firmware/gpu'
+    if old.is_symlink():
+        if old.resolve()!=new or not new.is_dir(): die('Unexpected GPU firmware symlink')
+    else:
+        if not old.is_dir() or new.exists() or new.is_symlink(): die('Unexpected GPU firmware paths; not moving')
+        new.parent.mkdir(exist_ok=True)
+        before={str(p.relative_to(old)):sha(p) for p in old.rglob('*') if p.is_file()}
+        if not before: die('Empty firmware directory')
+        old.rename(new)
+        try: old.symlink_to(os.path.relpath(new,old.parent),target_is_directory=True)
+        except BaseException: new.rename(old); raise
+        if before!={str(p.relative_to(new)):sha(p) for p in new.rglob('*') if p.is_file()}: die('Firmware verification failed')
+    # Keep absolute CONFIG_EXTRA_FIRMWARE_DIR unchanged through compatibility link.
+    for name in re.search(r'^CONFIG_EXTRA_FIRMWARE="(.*)"$',(B/'.config').read_text(),re.M).group(1).split():
+        if not (old/name).is_file(): die('Missing embedded firmware '+name)
+    print('GPU firmware canonical path:',new,'; compatibility path retained:',old)
+    deploy('--validate-offline')
+
+def safety(p):
+    if p.resolve()!=p or p.is_symlink(): die('Symlink in cleanup path: '+str(p))
+    mounts=out('findmnt','-rn','-o','TARGET').splitlines()
+    if any(x==str(p) or x.startswith(str(p)+'/') for x in mounts): die('Mounted cleanup path: '+str(p))
+    if p.is_dir() and any(p.rglob('.git')): die('Git data under '+str(p))
+def check_offline(h):
+    if not re.fullmatch('[a-fA-F0-9]{64}',h or ''): die('Supply independently measured phone boot hash')
+    maint('offline-check','--phone-hash',h)
+
+def graphics(apply,h):
+    paths=[ROOT/'h918-stage9-graphics/modules-display12e',ROOT/'h918-stage9-graphics/display12e-modules.tar.gz']
+    for p in paths:
+        if p.exists(): safety(p); print(out('du','-sh',p))
+    if not apply: return
+    check_offline(h)
+    for p in paths:
+        if p.exists():
+            safety(p)
+            if p.is_dir(): shutil.rmtree(p)
+            elif p.is_file(): p.unlink()
+            else: die('Unexpected graphics artifact '+str(p))
+    print('Removed only listed historical graphics module outputs.')
+
+def history(apply,h,extra):
+    base=ROOT/'phone-backups/boot-history'; safety(base)
+    rows=[]
+    for p in sorted(base.glob('boot-*/boot.img')):
+        safety(p); d=p.parent
+        if not (d/'boot.sha256').is_file() or not (d/'geometry.txt').is_file(): die('Incomplete backup: '+str(d))
+        digest=sha(p)
+        if digest!=(d/'boot.sha256').read_text().strip(): die('Backup SHA mismatch: '+str(d))
+        g=(d/'geometry.txt').read_text().splitlines()
+        if len(g)!=4 or not g[3].isdigit() or int(g[3])!=p.stat().st_size: die('Invalid geometry '+str(d))
+        rows.append((p,digest))
+    if not rows: print('No boot history images'); return
+    known={sha(ROOT/'boot-h918.img'),sha(REL/'boot.img')}
+    keep={rows[0][0].parent.name,*[p.parent.name for p,_ in rows[-2:]],*extra}
+    if not set(extra)<={p.parent.name for p,_ in rows}: die('Unknown --keep backup directory')
+    remove=[]
+    for p,digest in rows:
+        retain=p.parent.name in keep or digest in known
+        print('KEEP  ' if retain else 'RETIRE',digest,p.parent.name)
+        if not retain: remove.append((p,digest))
+    print('Potential reclaim:',sum(p.stat().st_size for p,_ in remove),'bytes; metadata retained')
+    if not apply: return
+    check_offline(h)
+    for p,digest in remove:
+        safety(p)
+        if sha(p)!=digest: die('Backup changed '+str(p))
+        (p.parent/'retired.txt').write_text('Historical boot image retired '+time.strftime('%Y-%m-%d')+'\nSHA256 '+digest+'\n')
+        p.unlink()
+    print('Retired',len(remove),'boot images; oldest and newest two retained, plus explicit keeps and matching stock/stable hashes.')
+
+def main():
+    a=argparse.ArgumentParser(description=__doc__); s=a.add_subparsers(dest='cmd',required=True)
+    for n in ['inventory','verify','layout','modules','package','validate','preflight','flash','reboot','audit']: s.add_parser(n)
+    b=s.add_parser('sync'); b.add_argument('--method',choices=['su','sudo','manual'],default='manual'); b.add_argument('--remote-dir'); b.add_argument('--verify-only',action='store_true')
+    b=s.add_parser('build'); b.add_argument('--revision',required=True); b.add_argument('--jobs',type=int,default=os.cpu_count() or 1)
+    for n in ['cleanup-graphics','prune-history']:
+        b=s.add_parser(n); b.add_argument('--apply',action='store_true'); b.add_argument('--phone-hash');
+        if n=='prune-history': b.add_argument('--keep',action='append',default=[])
+    b=s.add_parser('rollback'); b.add_argument('directory')
+    args=a.parse_args()
+    if os.geteuid()==0: die('Run on Fedora as normal user')
+    if not (SRC/'Makefile').is_file() or not (B/'.config').is_file() or not DEP.is_file(): die('Not expected project: '+str(ROOT))
+    c=args.cmd
+    if c in ('inventory','verify'): maint(c)
+    elif c=='build': build(args.revision,max(1,args.jobs))
+    elif c=='modules': modules()
+    elif c=='sync': sync_modules(args.method,args.remote_dir,args.verify_only)
+    elif c=='package': package()
+    elif c=='validate': deploy('--validate-offline')
+    elif c=='preflight': deploy('--preflight')
+    elif c=='flash': flash()
+    elif c=='rollback': deploy('--restore',args.directory)
+    elif c=='reboot':
+        if not out(*ADB,'shell','getprop ro.twrp.version'): die('TWRP not detected; reboot native Linux manually')
+        run(*ADB,'shell','sync'); run(*ADB,'reboot')
+    elif c=='layout': layout()
+    elif c=='cleanup-graphics': graphics(args.apply,args.phone_hash)
+    elif c=='prune-history': history(args.apply,args.phone_hash,args.keep)
+    elif c=='audit':
+        run('ssh','-t',SSH,"su -c 'uname -a; systemctl --failed; for r in /sys/class/remoteproc/remoteproc*; do [ -f \"$r/name\" ] && cat \"$r/name\" \"$r/state\"; done; nmcli device status; dmesg | tail -100'")
+if __name__=='__main__':
+    try: main()
+    except (OSError,subprocess.CalledProcessError,ValueError) as e: die(str(e))
